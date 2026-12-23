@@ -197,3 +197,78 @@ def test_create_existing_snapshot_check_mode(connect_mock, capfd, mocker):
     assert not output["changed"]
     assert output["msg"] == "Snapshot test is already present"
     api.nodes.return_value.lxc.return_value.snapshot.post.assert_not_called()
+
+
+UNBIND_ARGS = {
+    "hostname": "test-lxc",
+    "api_user": "root@pam",
+    "api_password": "secret",
+    "api_host": "127.0.0.1",
+    "state": "present",
+    "snapname": "test",
+    "timeout": 1,
+    "unbind": True,
+}
+MOUNTPOINTS = {"mp0": "local:100/vm-100-disk-1.raw,mp=/data", "mp1": "/srv,mp=/srv"}
+
+
+def fake_api_unbind(mocker, snapshot_status):
+    """Return an API with a stopped container that has two mountpoints."""
+    r = fake_api(mocker)
+    container = r.nodes.return_value.lxc.return_value
+    container.config.get.return_value = {"hostname": "test-lxc", **MOUNTPOINTS}
+    container.status.current.return_value.get.return_value = {"status": "stopped"}
+    container.snapshot.get.return_value = [{"name": "current"}]
+    r.nodes.return_value.tasks.return_value.status.get.return_value = snapshot_status
+    r.nodes.return_value.tasks.return_value.log.get.return_value = [{"n": 1, "t": "log line"}]
+    return r
+
+
+def run_unbind(api, capfd, mocker):
+    mocker.patch.object(proxmox_utils.ProxmoxAnsible, "_connect", return_value=api)
+    mocker.patch.object(proxmox_snap.time, "sleep")
+    with set_module_args(UNBIND_ARGS), pytest.raises(SystemExit):
+        proxmox_snap.main()
+    out, err = capfd.readouterr()
+    assert not err
+    return json.loads(out)
+
+
+def test_create_snapshot_unbind(capfd, mocker):
+    api = fake_api_unbind(mocker, {"status": "stopped", "exitstatus": "OK"})
+    config = api.nodes.return_value.lxc.return_value.config
+
+    assert run_unbind(api, capfd, mocker)["changed"]
+    assert config.put.call_args_list == [mocker.call(delete="mp0 mp1"), mocker.call(**MOUNTPOINTS)]
+
+
+def test_create_snapshot_unbind_restores_mountpoints_when_task_fails(capfd, mocker):
+    api = fake_api_unbind(mocker, {"status": "stopped", "exitstatus": "snapshot feature is not available"})
+    config = api.nodes.return_value.lxc.return_value.config
+
+    output = run_unbind(api, capfd, mocker)
+    assert output["failed"]
+    assert "Reached timeout while waiting for creating VM snapshot" in output["msg"]
+    assert config.put.call_args_list == [mocker.call(delete="mp0 mp1"), mocker.call(**MOUNTPOINTS)]
+
+
+def test_create_snapshot_unbind_restores_mountpoints_when_request_fails(capfd, mocker):
+    api = fake_api_unbind(mocker, {"status": "stopped", "exitstatus": "OK"})
+    container = api.nodes.return_value.lxc.return_value
+    container.snapshot.post.side_effect = Exception("500 Internal Server Error")
+
+    output = run_unbind(api, capfd, mocker)
+    assert output["failed"]
+    assert "500 Internal Server Error" in output["msg"]
+    assert container.config.put.call_args_list == [mocker.call(delete="mp0 mp1"), mocker.call(**MOUNTPOINTS)]
+
+
+def test_create_snapshot_unbind_reports_mountpoints_when_restore_fails(capfd, mocker):
+    api = fake_api_unbind(mocker, {"status": "running"})
+    config = api.nodes.return_value.lxc.return_value.config
+    config.put.side_effect = [None, Exception("CT is locked (snapshot)")]
+
+    output = run_unbind(api, capfd, mocker)
+    assert output["failed"]
+    assert "CT is locked (snapshot)" in output["msg"]
+    assert MOUNTPOINTS["mp0"] in output["msg"]

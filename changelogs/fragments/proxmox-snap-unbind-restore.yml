@@ -1,0 +1,3 @@
+---
+bugfixes:
+  - proxmox_snap - restore the mountpoints of the container when ``unbind=true`` is set and the snapshot fails or runs into the timeout. Before, the container stayed without its mountpoints.

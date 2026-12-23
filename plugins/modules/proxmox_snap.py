@@ -198,7 +198,12 @@ class ProxmoxSnapAnsible(ProxmoxAnsible):
         # NOTE: requires auth as `root@pam`, API tokens are not supported
         # see https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/lxc/{vmid}/config
         # restore original config
-        self.vmconfig(vm, vmid).put(**mountpoints)
+        try:
+            self.vmconfig(vm, vmid).put(**mountpoints)
+        except Exception as e:
+            self.module.fail_json(
+                msg=f"Unable to restore mountpoints {mountpoints} of container {vmid}: {to_native(e)}"
+            )
         # start container (if was running before snap)
         if vmstatus == "running":
             self.start_instance(vm, vmid, timeout)
@@ -243,32 +248,38 @@ class ProxmoxSnapAnsible(ProxmoxAnsible):
         if self.module.check_mode:
             return True
 
-        if vm["type"] == "lxc":
-            if unbind is True:
-                mountpoints = self._container_mp_get(vm, vmid)
-                vmstatus = self.vmstatus(vm, vmid).current().get()["status"]
-                if mountpoints:
-                    self._container_mp_disable(vm, vmid, timeout, unbind, mountpoints, vmstatus)
-            taskid = self.snapshot(vm, vmid).post(snapname=snapname, description=description)
-        else:
-            taskid = self.snapshot(vm, vmid).post(snapname=snapname, description=description, vmstate=int(vmstate))
+        mountpoints = {}
+        vmstatus = None
+        if vm["type"] == "lxc" and unbind:
+            mountpoints = self._container_mp_get(vm, vmid)
+            vmstatus = self.vmstatus(vm, vmid).current().get()["status"]
+            if mountpoints:
+                self._container_mp_disable(vm, vmid, timeout, unbind, mountpoints, vmstatus)
 
-        while timeout >= 0:
-            if self.api_task_ok(vm["node"], taskid):
-                break
-            if timeout == 0:
-                last_log = self.proxmox_api.nodes(vm["node"]).tasks(taskid).log.get()[:1]
-                self.module.fail_json(
-                    msg=f"Reached timeout while waiting for creating VM snapshot. Last line in task before timeout: {last_log}"
-                )
+        params = dict(snapname=snapname, description=description)
+        if vm["type"] != "lxc":
+            params["vmstate"] = int(vmstate)
 
-            time.sleep(1)
-            timeout -= 1
-        if vm["type"] == "lxc" and unbind is True and mountpoints:
-            self._container_mp_restore(vm, vmid, timeout, unbind, mountpoints, vmstatus)
+        try:
+            taskid = self.snapshot(vm, vmid).post(**params)
+            created = self.api_task_ok(vm["node"], taskid)
+            while not created and timeout > 0:
+                time.sleep(1)
+                timeout -= 1
+                created = self.api_task_ok(vm["node"], taskid)
+        finally:
+            # Restore the mountpoints even if the snapshot failed, otherwise the container loses them.
+            if mountpoints:
+                self._container_mp_restore(vm, vmid, timeout, unbind, mountpoints, vmstatus)
+
+        if not created:
+            last_log = self.proxmox_api.nodes(vm["node"]).tasks(taskid).log.get()[:1]
+            self.module.fail_json(
+                msg=f"Reached timeout while waiting for creating VM snapshot. Last line in task before timeout: {last_log}"
+            )
 
         self.snapshot_retention(vm, vmid, retention)
-        return timeout > 0
+        return True
 
     def snapshot_remove(self, vm, vmid, timeout, snapname, force):
         if self.module.check_mode:
